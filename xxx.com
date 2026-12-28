@@ -18,6 +18,9 @@
                  AddPlayerCards (Player tab: grouped cards - Protection, Movement, Flight, Camera & physics - plus Reset and Rejoin buttons),
                  AddWorldCards (World tab: avatar changer with preview (visual only), Lighting, Teleport / Spectate, Performance)
     Systems    : notifications, UI sounds, accent colour, config save/load, mobile floating button
+    PC client  : Library:ShowPCClientPopup / PromptPCClient (themed pop-up), Library:LoadPCClient (runs CONFIG.PCClientUrl),
+                 Tab:AddPCClientCards (status card + auto-hide of the game's player list). Mobile only: on a PC nothing shows.
+                 The DEMO shows the pop-up before the menu opens.
     Icons      : loaded from https://molto.pages.dev/source.lua (Lucide set). Any Lucide name works for AddTab Icon and
                  for the Icon option of any card ("swords", "sprout", "globe" ...). Short names also work: Home, Dashboard,
                  Combat, Eye, World, Farm, User, Settings, Target, Palette, Flash, Sliders, Keyboard, Volume, Edit, Save,
@@ -35,7 +38,25 @@
     NOT BUILT OR RUN HERE. Written without access to Roblox or an executor.
 ]]
 
+-- Startup timing: bootMark(name) records wall time and CPU time since the previous mark, bootReport(label) prints them in one
+-- line. Wall far above CPU = waiting on the network; CPU high = compute (an obfuscator slows exactly this). Set false to silence.
+local BOOT_TIMING = true
+local function bootWall() return DateTime.now().UnixTimestampMillis / 1000 end
+local Boot = { wall0 = bootWall(), wall = bootWall(), cpu = os.clock(), marks = {} }
+local function bootMark(name)
+	if not BOOT_TIMING then return end
+	local w, c = bootWall(), os.clock()
+	table.insert(Boot.marks, string.format("%s %.2fs (cpu %.2fs)", name, w - Boot.wall, c - Boot.cpu))
+	Boot.wall, Boot.cpu = w, c
+end
+local function bootReport(label)
+	if not BOOT_TIMING then return end
+	print(string.format("[xxx.com] %s after %.2fs | %s", label, bootWall() - Boot.wall0, table.concat(Boot.marks, " | ")))
+	Boot.marks = {}
+end
+
 if not game:IsLoaded() then game.Loaded:Wait() end
+bootMark("game loaded")
 
 local Players = game:GetService("Players")
 local TweenService = game:GetService("TweenService")
@@ -122,6 +143,15 @@ local CONFIG = {
 	FovColor = Color3.fromRGB(255, 255, 255),
 	FovTransparency = 0.5,       -- Drawing semantics: 1 = fully visible, 0 = invisible
 	FovSides = 64,               -- NumSides of the circle
+
+	-- PC client (device spoofer): script that is fetched and run when the PC client pop-up is confirmed.
+	-- Value copied from the Zenith script's "Fake PC Client" prompt. Its contents were not reviewed here.
+	PCClientUrl = "https://raw.githubusercontent.com/yBloodz/Free-scripts/refs/heads/main/MVSD-DEVICE-SPOOFER",
+	PCClientPromptOnStart = true, -- DEMO: show the pop-up before the menu opens
+	PCClientMobileOnly = true,    -- the PC client is offered on phones and tablets only; false lifts this (testing on a PC)
+	-- Auto-hide of the game's own player list (see pcFindPanel). Matched by text: a title label and one column label.
+	PCClientPanelTitles = { "PLAYERS" },
+	PCClientPanelMarkers = { "USERNAME", "KILLS", "RANK" },
 }
 
 ----------------------------------------------------------------------
@@ -247,6 +277,7 @@ do
 		warn("[xxx.com] icon registry failed to load: " .. tostring(res))
 	end
 end
+bootMark("icon registry")
 
 -- Library name -> Lucide name candidates (first one the registry knows wins). Unlisted names are tried as raw Lucide names.
 local ICON_ALIAS = {
@@ -263,6 +294,7 @@ local ICON_ALIAS = {
 	Warning = { "triangle-alert", "alert-triangle" }, Error = { "circle-x", "x-circle" },
 	Close = { "x" }, Check = { "check" },
 	Shuffle = { "shuffle" }, Users = { "users" }, Copy = { "copy" }, EyeOff = { "eye-off" },
+	Monitor = { "monitor" }, Loader = { "loader-circle", "loader-2", "loader" },
 }
 
 local iconCache = {}
@@ -292,6 +324,7 @@ if Icons then
 	end
 	pcall(Icons.PreloadAsync, names)
 end
+bootMark("icon preload")
 
 local IconObj = {}
 IconObj.__index = IconObj
@@ -309,6 +342,43 @@ end
 -- Lucide has no filled variant. Kept so the tab code stays unchanged; selection is shown by colour and the pill.
 function IconObj:SetFilled() end
 
+-- Some devices (seen on mobile executors) cannot apply the icon font, so every icon shows its ligature name as plain
+-- text ("house", "swords" ...). drawIcon checks the first icons it draws: if a glyph is much wider than the icon box the
+-- font did not load, and from then on icons use sprite images instead. Sprites come from the registry's own Url when it
+-- has one, otherwise from the Lucide registry the Zenith script used (loaded only when needed). If neither works the
+-- icon degrades to a dot, never to text.
+local ALT_ICON_URL = "https://raw.githubusercontent.com/deividcomsono/lucide-roblox-direct/refs/heads/main/source.lua"
+local fontIcons = nil -- nil = not checked yet, "ok" = font renders glyphs, "bad" = font shows plain text
+local altIcons, altState, altWaiters = nil, nil, {} -- altState: nil, "loading", "ready", "failed"
+
+local function withAltIcons(cb)
+	if altState == "ready" then return cb(altIcons) end
+	if altState == "failed" then return cb(nil) end
+	table.insert(altWaiters, cb)
+	if altState == "loading" then return end
+	altState = "loading"
+	task.spawn(function()
+		local ok, res = pcall(function() return loadstring(game:HttpGet(ALT_ICON_URL))() end)
+		if ok and type(res) == "table" and type(res.GetAsset) == "function" then
+			altIcons, altState = res, "ready"
+		else
+			altState = "failed"
+			warn("[xxx.com] fallback icon registry failed to load: " .. tostring(res))
+		end
+		local waiters = altWaiters
+		altWaiters = {}
+		for _, w in ipairs(waiters) do pcall(w, altIcons) end
+	end)
+end
+
+local function altAsset(kind)
+	for _, name in ipairs(ICON_ALIAS[kind] or { kind }) do
+		local ok, a = pcall(altIcons.GetAsset, name)
+		if ok and type(a) == "table" then return a end
+	end
+	return nil
+end
+
 -- kind: a name from ICON_ALIAS or any Lucide name. props are applied to the icon's root Frame (Position, AnchorPoint, Parent ...).
 local function drawIcon(kind, size, color, filled, props)
 	local root = new("Frame", {
@@ -317,29 +387,89 @@ local function drawIcon(kind, size, color, filled, props)
 	for key, v in pairs(props or {}) do root[key] = v end
 	local icon = setmetatable({ Frame = root, _size = size, _color = color }, IconObj)
 
+	-- swaps the drawn object; the old one is destroyed
+	local function setPaint(obj, prop)
+		local old = icon._paint
+		icon._paint = { obj = obj, prop = prop }
+		obj[prop] = icon._color
+		if old and old.obj ~= obj then old.obj:Destroy() end
+	end
+	local function toDot()
+		local dot = new("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(math.max(4, size * 0.3), math.max(4, size * 0.3)),
+			BackgroundColor3 = icon._color, BorderSizePixel = 0, Parent = root,
+		})
+		corner(dot, 99)
+		setPaint(dot, "BackgroundColor3")
+	end
+	-- a: registry asset with Url (or Id) and optional ImageRectOffset / ImageRectSize. Returns false when it has no image.
+	local function toSprite(a)
+		local image = a.Url
+		local id = a.Id or a.id
+		if not image and id then image = "rbxassetid://" .. tostring(id) end
+		if not image then return false end
+		local img = new("ImageLabel", {
+			BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Image = image,
+			ImageColor3 = icon._color, ScaleType = Enum.ScaleType.Fit, Parent = root,
+		})
+		local ro = a.ImageRectOffset or a.imageRectOffset
+		local rs = a.ImageRectSize or a.imageRectSize
+		if ro and rs then
+			img.ImageRectOffset = ro
+			img.ImageRectSize = rs
+		end
+		setPaint(img, "ImageColor3")
+		return true
+	end
+	-- the font path is unusable: sprite from the main registry, else from the fallback registry, else a dot
+	local function fallback(a)
+		if a and toSprite(a) then return end
+		toDot() -- replaces the plain-text label at once; a sprite from the fallback registry replaces the dot when it arrives
+		withAltIcons(function(reg)
+			if not root.Parent or not reg then return end
+			local alt = altAsset(kind)
+			if alt then toSprite(alt) end
+		end)
+	end
+
 	local asset = resolveIcon(kind)
-	if asset and asset.FontFace and asset.Text then
+	if asset and asset.FontFace and asset.Text and fontIcons ~= "bad" then
 		local lbl = new("TextLabel", {
 			BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), FontFace = asset.FontFace, Text = asset.Text,
 			TextSize = size, TextColor3 = color, TextWrapped = false,
 			TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center, Parent = root,
 		})
 		icon._paint = { obj = lbl, prop = "TextColor3" }
+		if fontIcons == nil then
+			task.spawn(function()
+				pcall(ContentProvider.PreloadAsync, ContentProvider, { lbl })
+				for _ = 1, 40 do
+					if not lbl.Parent then return end
+					if fontIcons == "ok" then return end
+					if fontIcons == "bad" then return fallback(asset) end
+					local bx = lbl.TextBounds.X
+					-- a glyph is about one em wide; a three-letter name or longer is clearly wider when it is plain text
+					if bx > 0 and #asset.Text >= 3 then
+						if bx > size * 1.25 then
+							fontIcons = "bad"
+							warn("[xxx.com] icon font did not render (glyph width " .. math.floor(bx) .. " for size " .. size
+								.. "), using sprite icons. Registry asset has Url: " .. tostring(asset.Url ~= nil))
+							return fallback(asset)
+						end
+						fontIcons = "ok"
+						return
+					end
+					task.wait(0.25)
+				end
+			end)
+		end
+	elseif asset and fontIcons == "bad" and asset.FontFace then
+		fallback(asset)
 	elseif asset and asset.Url then
-		local img = new("ImageLabel", {
-			BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Image = asset.Url,
-			ImageRectSize = asset.ImageRectSize, ImageRectOffset = asset.ImageRectOffset,
-			ImageColor3 = color, ScaleType = Enum.ScaleType.Fit, Parent = root,
-		})
-		icon._paint = { obj = img, prop = "ImageColor3" }
+		toSprite(asset)
 	else
-		local dot = new("Frame", {
-			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
-			Size = UDim2.fromOffset(math.max(4, size * 0.3), math.max(4, size * 0.3)),
-			BackgroundColor3 = color, BorderSizePixel = 0, Parent = root,
-		})
-		corner(dot, 99)
-		icon._paint = { obj = dot, prop = "BackgroundColor3" }
+		toDot()
 	end
 	return icon
 end
@@ -767,6 +897,9 @@ local Library = {
 	_notifHolder = nil,
 	_notifList = {},
 	_notifOrder = 0,
+	PCClientState = "off", -- "off" | "loading" | "on"
+	PCAutoHide = true,      -- hide the game's player list while the PC client is on (mobile only)
+	_pcListeners = {},
 }
 local Window = {}
 Window.__index = Window
@@ -931,6 +1064,619 @@ function Library:Notify(o)
 	hit.MouseEnter:Connect(function() if not dismissed then progress:Pause() end end)
 	hit.MouseLeave:Connect(function() if not dismissed then progress:Play() end end)
 	self:PlaySound("Notify_" .. ntype)
+end
+
+----------------------------------------------------------------------
+-- PC client (device spoofer). Ported from the Zenith script's "Fake PC Client" prompt.
+--   Library:LoadPCClient()         fetch and run CONFIG.PCClientUrl once per session -> ok, err
+--   Library:ShowPCClientPopup(o)   themed pop-up, returns at once. o.Callback(accepted, ok, err) runs once when it ends.
+--                                  Optional: o.Title, o.Text, o.Hint
+--   Library:PromptPCClient(o)      same pop-up, but yields until it ends -> accepted, ok, err
+--   Tab:AddPCClientCards(o)        status card that opens the pop-up (defined next to AddLabel)
+--   Library.PCClientState          "off" | "loading" | "on"
+-- Needs HttpGet and loadstring from the executor. The remote script is third-party code and was not reviewed here.
+-- UNVERIFIED: the pop-up wording says the game will treat the device as a PC. That is taken from the script's name
+-- ("Fake PC Client" / "DEVICE-SPOOFER"), not from reading it. Change PC_BODY or pass o.Text if it does something else.
+----------------------------------------------------------------------
+-- Availability: the PC client is for phones and tablets only. On a real PC the loader refuses, the pop-up never opens and
+-- the Settings card is not created. CONFIG.PCClientMobileOnly = false lifts this (for testing on a PC).
+local function pcAllowed()
+	if CONFIG.PCClientMobileOnly == false then return true end
+	local okP, plat = pcall(function() return UserInputService:GetPlatform() end)
+	if okP and (plat == Enum.Platform.Android or plat == Enum.Platform.IOS) then return true end
+	return UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+end
+
+function Library:IsPCClientAvailable() return pcAllowed() end
+
+-- Auto-hide: a game that sees a PC client puts up its own PLAYERS panel, which covers a phone screen. On a PC that panel is
+-- closed with the Tab key, so the same key is sent here (VirtualInputManager, with the executor's keypress as a fallback).
+-- The panel is found by text, never by a fixed path, and Tab is sent only while the panel is really on screen, so the toggle
+-- can never open a panel that is already closed. If two Tab presses in a row do not close it, the panel is hidden directly
+-- (Visible = false) and kept hidden; turning auto-hide off, or unloading the UI, undoes that direct hide.
+-- UNVERIFIED in game: the Tab press needs VirtualInputManager (or keypress) to work on your mobile executor, and the panel is
+-- matched by a title label from CONFIG.PCClientPanelTitles plus one column label from CONFIG.PCClientPanelMarkers.
+local PCHider = { token = 0, running = false, label = nil, root = nil, conn = nil, restore = false, force = false, tries = 0 }
+
+local function pcNorm(s) return (tostring(s):upper():gsub("%s+", "")) end
+local function pcSet(list)
+	local t = {}
+	for _, v in ipairs(list or {}) do t[pcNorm(v)] = true end
+	return t
+end
+
+local function pcHasMarker(root, markers)
+	for _, d in ipairs(root:GetDescendants()) do
+		if (d:IsA("TextLabel") or d:IsA("TextButton")) and markers[pcNorm(d.Text)] then return true end
+	end
+	return false
+end
+
+-- Returns the title label and the panel root (used only for the direct hide). The root is the largest ancestor that is not
+-- a full-screen container (both sides at least 90% of the screen).
+local function pcFindPanel(playerGui)
+	local titles, markers = pcSet(CONFIG.PCClientPanelTitles), pcSet(CONFIG.PCClientPanelMarkers)
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	for _, d in ipairs(playerGui:GetDescendants()) do
+		if (d:IsA("TextLabel") or d:IsA("TextButton")) and titles[pcNorm(d.Text)]
+			and not (Library._gui and d:IsDescendantOf(Library._gui)) then
+			local anc, found = d.Parent, nil
+			while anc and anc:IsA("GuiObject") do
+				if pcHasMarker(anc, markers) then
+					found = anc
+					break
+				end
+				anc = anc.Parent
+			end
+			if found then
+				local root, p = found, found.Parent
+				while p and p:IsA("GuiObject") do
+					local sz = p.AbsoluteSize
+					if sz.X >= vp.X * 0.9 and sz.Y >= vp.Y * 0.9 then break end
+					root, p = p, p.Parent
+				end
+				return d, root
+			end
+		end
+	end
+	return nil, nil
+end
+
+-- True while the object is drawn on screen: every GuiObject above it visible, its ScreenGui enabled, not faded out
+-- (label or CanvasGroup) and inside the viewport.
+local function pcShown(obj)
+	if obj:IsA("TextLabel") or obj:IsA("TextButton") then
+		if obj.TextTransparency >= 0.95 then return false end
+	end
+	local cur, gui = obj, false
+	while cur do
+		if cur:IsA("GuiObject") then
+			if not cur.Visible then return false end
+			if cur:IsA("CanvasGroup") and cur.GroupTransparency >= 0.95 then return false end
+		elseif cur:IsA("LayerCollector") then
+			if not cur.Enabled then return false end
+			gui = true
+			break
+		end
+		cur = cur.Parent
+	end
+	if not gui then return false end
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local pos, sz = obj.AbsolutePosition, obj.AbsoluteSize
+	return sz.X > 0 and sz.Y > 0 and pos.X < vp.X and pos.Y < vp.Y and pos.X + sz.X > 0 and pos.Y + sz.Y > 0
+end
+
+-- One Tab press. Returns ok, method.
+local function pcPressTab()
+	local okV = pcall(function()
+		local vim = game:GetService("VirtualInputManager")
+		vim:SendKeyEvent(true, Enum.KeyCode.Tab, false, game)
+		task.wait(0.05)
+		vim:SendKeyEvent(false, Enum.KeyCode.Tab, false, game)
+	end)
+	if okV then return true, "VirtualInputManager" end
+	if type(keypress) == "function" and type(keyrelease) == "function" then
+		local okK = pcall(function()
+			keypress(0x09) -- VK_TAB
+			task.wait(0.05)
+			keyrelease(0x09)
+		end)
+		if okK then return true, "keypress" end
+	end
+	return false, nil
+end
+
+-- Manual toggle (the "Toggle player list" button): sends Tab once. Returns ok, method.
+function Library:TogglePCPlayerList()
+	if not pcAllowed() then return false, nil end
+	return pcPressTab()
+end
+
+local function pcRelease()
+	if PCHider.conn then
+		PCHider.conn:Disconnect()
+		PCHider.conn = nil
+	end
+	local root = PCHider.root
+	PCHider.root = nil
+	if root and root.Parent and PCHider.restore then root.Visible = true end
+	PCHider.restore = false
+end
+
+-- direct hide (fallback when Tab does nothing)
+local function pcHide(root)
+	pcRelease()
+	PCHider.root = root
+	PCHider.restore = root.Visible
+	root.Visible = false
+	PCHider.conn = root:GetPropertyChangedSignal("Visible"):Connect(function()
+		if root.Visible and PCHider.root == root then root.Visible = false end
+	end)
+end
+
+local function pcHiderSync()
+	local want = Library.PCAutoHide and Library.PCClientState == "on" and pcAllowed()
+	if not want then
+		PCHider.token += 1
+		PCHider.running = false
+		PCHider.force = false
+		PCHider.tries = 0
+		pcRelease()
+		return
+	end
+	if PCHider.running then return end
+	PCHider.running = true
+	local my = PCHider.token
+	task.spawn(function()
+		while PCHider.token == my do
+			local label = PCHider.label
+			if not (label and label.Parent) then
+				PCHider.label, PCHider.root = nil, nil
+				local lp = Players.LocalPlayer
+				local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
+				if pg then PCHider.label, PCHider.root = pcFindPanel(pg) end
+				label = PCHider.label
+			end
+			if label then
+				if pcShown(label) then
+					if PCHider.force then
+						if PCHider.root then pcHide(PCHider.root) end
+					elseif PCHider.tries >= 2 then
+						PCHider.force = true
+						warn("[xxx.com] Tab did not close the player list, hiding it directly instead")
+					elseif not UserInputService:GetFocusedTextBox() then
+						PCHider.tries += 1
+						pcPressTab()
+					end
+				else
+					PCHider.tries = 0 -- closed (or not there): the next time it shows up, Tab is tried again
+				end
+			end
+			task.wait(PCHider.tries > 0 and 1.2 or 1.5)
+		end
+	end)
+end
+
+function Library:SetPCAutoHide(v)
+	self.PCAutoHide = v == true
+	pcHiderSync()
+end
+
+do
+	local okEnv, active = pcall(function() return getgenv and getgenv().__xxxcom_pcclient == true end)
+	if okEnv and active and pcAllowed() then Library.PCClientState = "on" end
+end
+
+local function pcSetState(state)
+	Library.PCClientState = state
+	for _, fn in ipairs(Library._pcListeners) do pcall(fn, state) end
+	pcHiderSync()
+end
+pcHiderSync() -- the client may already be on from an earlier run of this script
+
+function Library:LoadPCClient()
+	if not pcAllowed() then return false, "the PC client is only available on mobile devices" end
+	if self.PCClientState == "on" then return true end
+	if self.PCClientState == "loading" then return false, "already loading" end
+	local url = CONFIG.PCClientUrl
+	if type(url) ~= "string" or url == "" then return false, "CONFIG.PCClientUrl is not set" end
+	if type(loadstring) ~= "function" then return false, "this executor has no loadstring" end
+
+	pcSetState("loading")
+	local ok, err = pcall(function()
+		local source = game:HttpGet(url)
+		if type(source) ~= "string" or source == "" then error("empty response from the PC client URL", 0) end
+		local runner, compileErr = loadstring(source)
+		if type(runner) ~= "function" then error("PC client script did not compile: " .. tostring(compileErr), 0) end
+		runner()
+	end)
+	if ok then
+		pcall(function() if getgenv then getgenv().__xxxcom_pcclient = true end end)
+		pcSetState("on")
+		return true
+	end
+	pcSetState("off")
+	return false, tostring(err)
+end
+
+local PC_POPUP_W = 380
+local PC_BODY = "Makes the game treat this device as a PC client. Enable it now, or skip and turn it on later."
+local PC_HINT = "Optional. Choose Not now to skip it."
+
+-- dark text on a light accent, white text on a dark one
+local function textOnColor(c)
+	return (c.R * 0.299 + c.G * 0.587 + c.B * 0.114) > 0.55 and T.KnobOn or Color3.new(1, 1, 1)
+end
+
+local function shortError(err)
+	local s = (tostring(err or "unknown error"):gsub("[\r\n].*$", ""))
+	s = (s:gsub("^%s+", ""))
+	if #s > 84 then s = s:sub(1, 81) .. "..." end
+	return s
+end
+
+function Library:ShowPCClientPopup(o)
+	o = o or {}
+	local lib = self
+	local gui = self._gui
+
+	local settled = false
+	local function settle(...)
+		if settled then return end
+		settled = true
+		if o.Callback then task.spawn(o.Callback, ...) end
+	end
+
+	if not gui then
+		settle(false)
+		return nil
+	end
+	if not pcAllowed() then
+		settle(false)
+		return nil
+	end
+	if self.PCClientState == "on" then
+		settle(true, true)
+		return nil
+	end
+	if self._pcPopup then return self._pcPopup end
+
+	local W = PC_POPUP_W
+	local innerW = W - 56
+	local bodyText = o.Text or PC_BODY
+	local bodyH = math.ceil(TextService:GetTextSize(bodyText, 13, T.Regular, Vector2.new(innerW, 1000)).Y)
+	local BADGE_Y = 26
+	local TITLE_Y = BADGE_Y + 64 + 16
+	local BODY_Y = TITLE_Y + 22 + 8
+	local STATUS_Y = BODY_Y + bodyH + 16
+	local BTN_Y = STATUS_Y + 34 + 16
+	local H = BTN_Y + 42 + 24
+
+	local conns, hooks = {}, {}
+	local function onAccent(fn)
+		table.insert(lib._accentHooks, fn)
+		table.insert(hooks, fn)
+		fn(lib.Accent)
+	end
+
+	-- scrim: swallows clicks so nothing behind the pop-up can be pressed
+	local scrim = new("TextButton", {
+		Name = "PCClientPopup", Text = "", AutoButtonColor = false, BorderSizePixel = 0,
+		BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
+		ZIndex = 50, Parent = gui,
+	})
+	local card = new("CanvasGroup", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(W, H),
+		BackgroundTransparency = 1, GroupTransparency = 1, Active = true, Parent = scrim,
+	})
+	corner(card, 20)
+	local scale = new("UIScale", { Scale = 1, Parent = card })
+
+	-- same surface as the main window: graphite gradient, hairline border, top sheen
+	local bg = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(1, 1, 1), Parent = card })
+	corner(bg, 20)
+	stroke(bg, T.Stroke, 1, 0.4)
+	new("UIGradient", {
+		Color = ColorSequence.new(Color3.fromRGB(64, 64, 70), Color3.fromRGB(11, 11, 13)), Rotation = 90, Parent = bg,
+	})
+	local sheen = new("Frame", {
+		Position = UDim2.fromOffset(28, 0), Size = UDim2.new(1, -56, 0, 1), BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0, Parent = bg,
+	})
+	new("UIGradient", {
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.5, 0.35), NumberSequenceKeypoint.new(1, 1),
+		}),
+		Parent = sheen,
+	})
+
+	-- badge with a pulse ring that runs while the client loads
+	local center = UDim2.fromOffset(W / 2, BADGE_Y + 32)
+	local ring = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = center, Size = UDim2.fromOffset(64, 64),
+		BackgroundTransparency = 1, Parent = card,
+	})
+	new("UICorner", { CornerRadius = UDim.new(0.5, 0), Parent = ring })
+	local ringStroke = stroke(ring, T.Text, 2, 1)
+	local badge = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = center, Size = UDim2.fromOffset(64, 64),
+		BackgroundColor3 = Color3.new(1, 1, 1), Parent = card,
+	})
+	corner(badge, 20)
+	new("UIGradient", {
+		Color = ColorSequence.new(Color3.fromRGB(62, 62, 68), Color3.fromRGB(28, 28, 32)), Rotation = 90, Parent = badge,
+	})
+	local badgeStroke = stroke(badge, T.Stroke, 1.5, 0.15)
+	drawIcon("Monitor", 30, T.Text, false, {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Parent = badge,
+	})
+
+	regHeading(new("TextLabel", {
+		BackgroundTransparency = 1, Position = UDim2.fromOffset(28, TITLE_Y), Size = UDim2.fromOffset(innerW, 22),
+		Font = T.Display, TextSize = 18, TextColor3 = T.Text, Text = o.Title or "Fake PC Client", Parent = card,
+	}))
+	new("TextLabel", {
+		BackgroundTransparency = 1, Position = UDim2.fromOffset(28, BODY_Y), Size = UDim2.fromOffset(innerW, bodyH),
+		Font = T.Regular, TextSize = 13, TextColor3 = Color3.fromRGB(176, 176, 184), TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Top, Text = bodyText,
+		Parent = card,
+	})
+
+	-- status strip: hint, loading, success or error
+	local status = new("Frame", {
+		Position = UDim2.fromOffset(28, STATUS_Y), Size = UDim2.fromOffset(innerW, 34),
+		BackgroundColor3 = Color3.fromRGB(20, 20, 23), BackgroundTransparency = 0.25, Parent = card,
+	})
+	corner(status, 10)
+	stroke(status, T.Stroke, 1, 0.65)
+	local function statusIcon(kind, color)
+		return drawIcon(kind, 16, color, false, {
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(20, 17), Visible = false, Parent = status,
+		})
+	end
+	local icons = {
+		ask = statusIcon("Info", T.Sub),
+		loading = statusIcon("Loader", T.Text),
+		ok = statusIcon("Success", NOTIF_COLORS.success),
+		fail = statusIcon("Error", NOTIF_COLORS.error),
+	}
+	local statusText = new("TextLabel", {
+		BackgroundTransparency = 1, Position = UDim2.fromOffset(38, 0), Size = UDim2.new(1, -50, 1, 0),
+		Font = T.Font, TextSize = 12, TextColor3 = T.Sub, TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd, Text = "", Parent = status,
+	})
+
+	-- buttons
+	local btnW = (innerW - 12) / 2
+	local function makeButton(x, primary)
+		local b = new("TextButton", {
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(x + btnW / 2, BTN_Y + 21),
+			Size = UDim2.fromOffset(btnW, 42), AutoButtonColor = false, BorderSizePixel = 0, Font = T.Bold,
+			TextSize = 14, Text = "", Parent = card,
+		})
+		corner(b, 12)
+		stroke(b, T.Stroke, 1, primary and 1 or 0.5)
+		local press = new("UIScale", { Parent = b })
+		local btn = { Inst = b, Enabled = true }
+		local function rest() return primary and lib.Accent or Color3.fromRGB(34, 34, 38) end
+		function btn.Paint()
+			b.BackgroundColor3 = rest()
+			b.TextColor3 = primary and textOnColor(lib.Accent) or T.Text
+			b.BackgroundTransparency = btn.Enabled and 0 or 0.5
+			b.TextTransparency = btn.Enabled and 0 or 0.45
+		end
+		function btn.SetEnabled(v)
+			btn.Enabled = v
+			btn.Paint()
+		end
+		b.MouseEnter:Connect(function()
+			if btn.Enabled then
+				tween(b, 0.15, { BackgroundColor3 = primary and lib.Accent:Lerp(Color3.new(1, 1, 1), 0.18) or Color3.fromRGB(48, 48, 54) })
+			end
+		end)
+		b.MouseLeave:Connect(function()
+			tween(press, 0.12, { Scale = 1 })
+			if btn.Enabled then tween(b, 0.15, { BackgroundColor3 = rest() }) end
+		end)
+		b.MouseButton1Down:Connect(function()
+			if btn.Enabled then tween(press, 0.1, { Scale = 0.96 }) end
+		end)
+		b.MouseButton1Up:Connect(function() tween(press, 0.12, { Scale = 1 }) end)
+		b.MouseButton1Click:Connect(function()
+			if btn.Enabled and btn.OnClick then
+				lib:PlaySound("Click")
+				btn.OnClick()
+			end
+		end)
+		btn.Paint()
+		return btn
+	end
+	local declineBtn = makeButton(28, false)
+	local acceptBtn = makeButton(28 + btnW + 12, true)
+
+	onAccent(function(c)
+		badgeStroke.Color = c
+		ringStroke.Color = c
+		sheen.BackgroundColor3 = c
+		acceptBtn.Paint()
+	end)
+
+	-- animation helpers
+	local spinConn
+	local pulse = {}
+	local function setSpin(on)
+		if spinConn then
+			spinConn:Disconnect()
+			spinConn = nil
+		end
+		icons.loading.Frame.Rotation = 0
+		if on then
+			spinConn = RunService.Heartbeat:Connect(function(dt)
+				icons.loading.Frame.Rotation = (icons.loading.Frame.Rotation + dt * 360) % 360
+			end)
+		end
+	end
+	local function setPulse(on)
+		for _, tw in ipairs(pulse) do tw:Cancel() end
+		table.clear(pulse)
+		ring.Size = UDim2.fromOffset(64, 64)
+		ringStroke.Transparency = 1
+		if not on then return end
+		ringStroke.Transparency = 0.35
+		local info = TweenInfo.new(1.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, -1)
+		pulse[1] = TweenService:Create(ring, info, { Size = UDim2.fromOffset(104, 104) })
+		pulse[2] = TweenService:Create(ringStroke, info, { Transparency = 1 })
+		for _, tw in ipairs(pulse) do tw:Play() end
+	end
+
+	local view, lastErr = "ask", nil
+	local function setView(v, msg)
+		view = v
+		for k, ic in pairs(icons) do ic.Frame.Visible = (k == v) end
+		setSpin(v == "loading")
+		setPulse(v == "loading")
+		if v == "ask" then
+			statusText.Text = o.Hint or PC_HINT
+			statusText.TextColor3 = T.Sub
+			acceptBtn.Inst.Text, declineBtn.Inst.Text = "Enable", "Not now"
+			acceptBtn.SetEnabled(true)
+			declineBtn.SetEnabled(true)
+		elseif v == "loading" then
+			statusText.Text = "Loading PC client..."
+			statusText.TextColor3 = T.Text
+			acceptBtn.Inst.Text, declineBtn.Inst.Text = "Loading...", "Hide"
+			acceptBtn.SetEnabled(false)
+			declineBtn.SetEnabled(true) -- a stuck download can always be dismissed; it keeps running in the background
+		elseif v == "ok" then
+			statusText.Text = "PC client is active"
+			statusText.TextColor3 = NOTIF_COLORS.success
+			acceptBtn.Inst.Text = "Done"
+			acceptBtn.SetEnabled(false)
+			declineBtn.SetEnabled(false)
+		else
+			statusText.Text = "Failed: " .. shortError(msg)
+			statusText.TextColor3 = NOTIF_COLORS.error
+			acceptBtn.Inst.Text, declineBtn.Inst.Text = "Retry", "Close"
+			acceptBtn.SetEnabled(true)
+			declineBtn.SetEnabled(true)
+		end
+	end
+
+	-- scale to the viewport (phones included)
+	local function baseScale()
+		local cam = workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+		return math.clamp(math.min(vp.X * 0.92 / W, vp.Y * 0.9 / H), 0.45, 1)
+	end
+	local base = baseScale()
+
+	local closed = false
+	local handle = {}
+	local function close(instant)
+		if closed then return end
+		closed = true
+		settle(false) -- no-op when a result was already reported
+		if lib._pcPopup == handle then lib._pcPopup = nil end
+		setSpin(false)
+		setPulse(false)
+		for _, c in ipairs(conns) do c:Disconnect() end
+		table.clear(conns)
+		for _, fn in ipairs(hooks) do
+			for i = #lib._accentHooks, 1, -1 do
+				if lib._accentHooks[i] == fn then table.remove(lib._accentHooks, i) end
+			end
+		end
+		if instant then
+			scrim:Destroy()
+			return
+		end
+		tween(scrim, 0.2, { BackgroundTransparency = 1 })
+		tween(card, 0.2, { GroupTransparency = 1 })
+		tween(scale, 0.2, { Scale = base * 0.92 }, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+		task.delay(0.25, function() scrim:Destroy() end)
+	end
+	handle.Close = close
+
+	declineBtn.OnClick = function()
+		if view == "fail" then settle(true, false, lastErr) end
+		close()
+	end
+	acceptBtn.OnClick = function()
+		if view ~= "ask" and view ~= "fail" then return end
+		setView("loading")
+		task.spawn(function()
+			local ok, err = lib:LoadPCClient()
+			if closed then return end
+			if ok then
+				setView("ok")
+				lib:PlaySound("Notify_success")
+				settle(true, true)
+				task.delay(1.1, close)
+			else
+				lastErr = err
+				setView("fail", err)
+				lib:PlaySound("Notify_error")
+			end
+		end)
+	end
+
+	-- click outside the card = Not now (only before anything has been started)
+	scrim.MouseButton1Click:Connect(function()
+		if view == "ask" and declineBtn.OnClick then declineBtn.OnClick() end
+	end)
+	-- Enter = Enable / Retry
+	table.insert(conns, UserInputService.InputBegan:Connect(function(input, gp)
+		if gp or UserInputService:GetFocusedTextBox() then return end
+		if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+		if input.KeyCode == Enum.KeyCode.Return and acceptBtn.Enabled then acceptBtn.OnClick() end
+	end))
+	if workspace.CurrentCamera then
+		table.insert(conns, workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+			if closed then return end
+			base = baseScale()
+			scale.Scale = base
+		end))
+	end
+
+	lib._pcPopup = handle
+	setView("ask")
+	scale.Scale = base * 0.9
+	lib:PlaySound("Open")
+	tween(scrim, 0.25, { BackgroundTransparency = 0.45 })
+	tween(card, 0.3, { GroupTransparency = 0 })
+	tween(scale, 0.45, { Scale = base }, Enum.EasingStyle.Back)
+	return handle
+end
+
+-- Yields until the pop-up ends. Returns accepted, ok, err (accepted = false when the user skipped it).
+function Library:PromptPCClient(o)
+	o = o or {}
+	local result, waiting = nil, nil
+	local opts = table.clone(o)
+	opts.Callback = function(...)
+		result = table.pack(...)
+		if o.Callback then pcall(o.Callback, ...) end
+		if waiting then task.spawn(waiting) end
+	end
+	if self._pcPopup then return false end -- one pop-up at a time; this call would never get its callback
+	if not self:ShowPCClientPopup(opts) and not result then return false end
+	if not result then
+		waiting = coroutine.running()
+		coroutine.yield()
+	end
+	return table.unpack(result, 1, result.n)
+end
+
+-- Called from Window:Destroy: closes the pop-up and drops the status listeners of the cards that are going away.
+function Library:_closePCUi()
+	local p = self._pcPopup
+	if p then p.Close(true) end
+	self._pcListeners = {}
+	PCHider.token += 1 -- stop the auto-hide loop and show the game's player list again
+	PCHider.running = false
+	pcRelease()
 end
 
 ----------------------------------------------------------------------
@@ -1440,6 +2186,7 @@ function Window:Destroy()
 	if self._destroyed then return end
 	self._destroyed = true
 	self:_closePopup()
+	Library:_closePCUi()
 	-- feature modules release their own resources first (held keys, parts, render steps), newest first
 	for i = #self._cleanups, 1, -1 do pcall(self._cleanups[i]) end
 	table.clear(self._cleanups)
@@ -1644,6 +2391,16 @@ function Tab:_reflow(animate)
 	self.Page.CanvasSize = UDim2.fromOffset(0, bottom + CONFIG.PageBottom)
 end
 
+-- Lays the tab out once, on the next resumption, however many cards were added before it. Used while cards are created.
+function Tab:_queueReflow()
+	if self._reflowQueued then return end
+	self._reflowQueued = true
+	task.defer(function()
+		self._reflowQueued = false
+		if not self.Window._destroyed then self:_reflow(false) end
+	end)
+end
+
 -- A card is shown only when the search matches it (it.searchOk, nil counts as a match) AND no feature module has
 -- hidden it (it.gated). Every writer of it.visible goes through here, so search can never undo a gate.
 -- Call Tab:_reflow afterwards.
@@ -1693,7 +2450,7 @@ local function makeCard(tab, est, title, desc, wide, tall, icon, divY)
 	}
 	table.insert(tab._items, item)
 	card.Parent = tab.Page
-	tab:_reflow(false)
+	tab:_queueReflow() -- one layout pass per tab instead of one per card (was quadratic while the tabs are built)
 	attachFx(tab.Window, card, card)
 	return card, item
 end
@@ -2296,6 +3053,77 @@ function Tab:AddLabel(o)
 		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = text, Parent = card,
 	})
 	return { Set = function(_, v) body.Text = tostring(v) end }
+end
+
+----------------------------------------------------------------------
+-- PC client card (Settings): status chip (OFF / ... / ON) and a click opens the PC client pop-up.
+-- The chip follows Library.PCClientState, so it also updates when the pop-up loads the client.
+----------------------------------------------------------------------
+function Tab:AddPCClientCards(o)
+	o = o or {}
+	if not pcAllowed() then return nil end -- mobile only: nothing is added on a PC
+	local STATE_TEXT = {
+		off = "Not active. Press to open the PC client pop-up.",
+		loading = "Loading the PC client...",
+		on = "Active for this session.",
+	}
+	local th = TextService:GetTextSize(STATE_TEXT.off, 12, T.Regular, Vector2.new(cardInnerWidth(o.Wide), 2000)).Y
+	local bodyY = 38
+	local card, item = makeCard(self, bodyY + th + 12, o.Title or "Fake PC Client", nil, o.Wide, nil, "Monitor", 31)
+	item.key = "fake pc client device spoofer pc"
+	item.side = o.Side
+	local body = new("TextLabel", {
+		BackgroundTransparency = 1, Position = UDim2.fromOffset(14, bodyY), Size = UDim2.new(1, -28, 0, th),
+		Font = T.Regular, TextSize = 12, TextColor3 = T.Sub, TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+		Text = STATE_TEXT.off, Parent = card,
+	})
+	local chip = new("TextLabel", {
+		AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 8), Size = UDim2.fromOffset(0, 20),
+		AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = T.Chip, Font = T.Bold, TextSize = 10,
+		TextColor3 = T.Sub, Text = "OFF", Parent = card,
+	})
+	corner(chip, 7)
+	stroke(chip, T.Stroke, 1, 0.5)
+	padding(chip, 8, 8, 0, 0)
+
+	local function refresh(state)
+		body.Text = STATE_TEXT[state] or STATE_TEXT.off
+		chip.Text = state == "on" and "ON" or (state == "loading" and "..." or "OFF")
+		chip.TextColor3 = state == "on" and NOTIF_COLORS.success or (state == "loading" and T.Text or T.Sub)
+	end
+	table.insert(Library._pcListeners, refresh)
+	refresh(Library.PCClientState)
+
+	local hit = new("TextButton", { Text = "", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = card })
+	attachFx(self.Window, card, hit)
+	hit.MouseButton1Click:Connect(function()
+		Library:PlaySound("Click")
+		local state = Library.PCClientState
+		if state == "on" then
+			Library:Notify({ Title = "Fake PC Client", Content = "Already active for this session.", Type = "info", Force = true })
+		elseif state == "loading" then
+			Library:Notify({ Title = "Fake PC Client", Content = "Still loading, one moment.", Type = "info", Force = true })
+		else
+			Library:ShowPCClientPopup()
+		end
+	end)
+	self:AddToggle({
+		Title = "Auto-hide player list", Description = "Close the PLAYERS panel the PC client brings up", Icon = "EyeOff",
+		Simple = true, Default = Library.PCAutoHide, Flag = "pc_autohide",
+		Callback = function(v) Library:SetPCAutoHide(v) end,
+	})
+	self:AddButton({
+		Title = "Toggle player list", Description = "Sends the Tab key to the game once", Icon = "Eye",
+		Callback = function()
+			local ok, via = Library:TogglePCPlayerList()
+			Library:Notify({
+				Title = "Player list", Type = ok and "info" or "error", Force = true,
+				Content = ok and ("Tab sent via " .. via) or "Could not send Tab: no VirtualInputManager or keypress",
+			})
+		end,
+	})
+	return { Instance = card }
 end
 
 ----------------------------------------------------------------------
@@ -8035,25 +8863,34 @@ end
 ----------------------------------------------------------------------
 -- DEMO: generic placeholders only. Replace with your own features or delete this section.
 ----------------------------------------------------------------------
+bootMark("define library")
 local win = Library:CreateWindow({ Name = "xxx.com", ToggleKey = Enum.KeyCode.RightShift })
+bootMark("window")
 
 -- empty tabs, to be filled later (Combat and Visuals, Player and World are separate)
 local homeTab = win:AddTab({ Name = "Home", Icon = "Home" })
 homeTab:AddHomeCards()
+bootMark("home")
 local combatTab = win:AddTab({ Name = "Combat", Icon = "Combat" })
 combatTab:AddSilentAimCards()
 combatTab:AddAimAssistCards()
+bootMark("combat")
 local visualsTab = win:AddTab({ Name = "Visuals", Icon = "Eye" })
 visualsTab:AddESPCards()
+bootMark("esp")
 local playerTab = win:AddTab({ Name = "Player", Icon = "User" })
 playerTab:AddPlayerCards()
+bootMark("player")
 local worldTab = win:AddTab({ Name = "World", Icon = "World" })
 worldTab:AddWorldCards()
+bootMark("world")
 local farmTab = win:AddTab({ Name = "Farm", Icon = "Farm" })
 farmTab:AddFarmCards()
+bootMark("farm")
 
 -- everything else lives in one Settings tab: example elements first, then the built-in settings cards
 local settings = win:AddTab({ Name = "Settings", Icon = "Settings" })
+settings:AddPCClientCards()
 settings:AddToggle({
 	Title = "Example toggle", Description = "Toggle with keybind chip and bell", Icon = "Combat",
 	Keybind = Enum.KeyCode.T, Notify = true,
@@ -8090,5 +8927,17 @@ local aboutTab = win:AddTab({ Name = "About", Icon = "Info" }) -- last tab in th
 aboutTab:AddAboutCards()
 
 win:SelectTab(homeTab, true) -- open on the Home tab
-win:Open()
-Library:Notify({ Title = "xxx.com", Content = "Loaded. Press RightShift to hide or show the menu.", Type = "success", Duration = 5 })
+bootMark("settings + about")
+bootReport("built")
+-- PC client: ask first (the Zenith script did the same), then open the menu. The prompt yields, so it gets its own thread.
+task.spawn(function()
+	if CONFIG.PCClientPromptOnStart and Library:IsPCClientAvailable() and Library.PCClientState == "off" then
+		Library:PromptPCClient({ Hint = "Optional. You can enable it later in Settings." })
+	end
+	bootMark("pc prompt (waits for you)")
+	if win._destroyed then return end
+	win:Open()
+	bootMark("open")
+	bootReport("menu open")
+	Library:Notify({ Title = "xxx.com", Content = "Loaded. Press RightShift to hide or show the menu.", Type = "success", Duration = 5 })
+end)
